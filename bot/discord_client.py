@@ -1,6 +1,7 @@
 """Discord bot client wiring voice reception, Gemini AI, TTS, and slash commands."""
 
 from __future__ import annotations
+from audio.dave_patch import apply_voice_recv_dave_patch
 
 import ctypes.util
 from typing import Dict
