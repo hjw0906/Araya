@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 try:
     from zoneinfo import ZoneInfo
@@ -33,8 +33,13 @@ class ErrorKind(Enum):
     RATE_LIMIT_MINUTE = "rate_limit_minute"   # RPM/TPM 초과 (단기 쿨다운)
     RATE_LIMIT_DAILY = "rate_limit_daily"     # RPD 초과 (태평양 시간 자정까지 쿨다운)
     SERVER_TRANSIENT = "server_transient"     # 500/503/504 일시 장애
+    TRANSIENT_SERVER = "server_transient"     # 하위 호환 별칭 (SERVER_TRANSIENT와 동일)
     MODEL_UNAVAILABLE = "model_unavailable"   # 404 / 종료됨 / 무료 티어 미지원 모델
     NON_RECOVERABLE = "non_recoverable"       # 잘못된 API 키, 잘못된 요청 등 (즉시 중단)
+
+
+# 하위 호환 별칭 (다른 모듈에서 ErrorCategory로 import하는 경우 지원)
+ErrorCategory = ErrorKind
 
 
 # 무료 티어에서 사용 불가한 유료 전용 모델 마커
@@ -175,8 +180,8 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
 
         return ErrorKind.RATE_LIMIT_MINUTE, retry_hint
 
-    # 3. 5xx 서버 일시 장애 / 과부하 / 타임아웃
-    if any(k in upper for k in (
+    # 3. 5xx 서버 일시 장애 / 과부하 / 타임아웃 / 빈 응답
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or any(k in upper for k in (
         "500",
         "502",
         "503",
@@ -187,6 +192,8 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
         "DEADLINE_EXCEEDED",
         "TIMEOUT",
         "TIMED OUT",
+        "EMPTY RESPONSE",
+        "빈 응답",
     )):
         return ErrorKind.SERVER_TRANSIENT, retry_hint
 
@@ -361,6 +368,19 @@ class GeminiModelManager:
         """현재 호출 가능한 모델 목록을 우선순위 순으로 반환합니다."""
         return [m for m in self._models if self._stats[m].is_available]
 
+    def get_next_available_model(
+        self,
+        exclude: Optional[Iterable[str]] = None,
+    ) -> Optional[str]:
+        """현재 호출 가능한 최우선 모델 1개를 반환합니다. (exclude에 포함된 모델 제외)"""
+        excluded = set(exclude) if exclude else set()
+        for m in self._models:
+            if m in excluded:
+                continue
+            if self._stats[m].is_available:
+                return m
+        return None
+
     def get_next_available_wait(self) -> float:
         """모든 모델이 쿨다운 중일 때 가장 빨리 풀리는 모델까지의 대기 시간(초)."""
         active = [s for s in self._stats.values() if not s.permanently_disabled]
@@ -378,9 +398,19 @@ class GeminiModelManager:
         if model_name in self._models:
             self._current_index = self._models.index(model_name)
 
-    def record_failure(self, model_name: str, exc: Exception) -> ErrorKind:
+    def record_failure(
+        self,
+        model_name: str,
+        exc: Exception,
+        kind: Optional[ErrorKind] = None,
+        retry_hint: Optional[float] = None,
+    ) -> ErrorKind:
         """실패를 기록하고 에러 유형에 따라 모델 쿨다운/비활성화를 설정합니다."""
-        kind, retry_hint = classify_api_error(exc)
+        if kind is None:
+            kind, retry_hint = classify_api_error(exc)
+        elif retry_hint is None:
+            retry_hint = _extract_retry_after_seconds(str(exc))
+
         stats = self._stats.get(model_name)
         if not stats:
             return kind
