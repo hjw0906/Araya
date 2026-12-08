@@ -1,0 +1,20 @@
+# Discord bot + voice send/receive
+discord.py[voice]>=2.4.0,<3.0.0
+discord-ext-voice-recv>=0.5.2a179
+PyNaCl>=1.5.0
+
+# Google Gemini Official SDK (Text + Gemini TTS)
+google-genai>=1.14.0
+
+# Voice Activity Detection & Lightweight STT (fits inside Render Free 512MB RAM)
+webrtcvad-wheels>=2.0.14
+SpeechRecognition>=3.10.4
+
+# Optional Free Fallback TTS (controlled by TTS_FALLBACK_ENABLED)
+edge-tts>=6.1.12
+
+# Environment management
+python-dotenv>=1.0.1
+
+# Optional local STT backend (DO NOT enable on Render Free 512MB RAM; for >=2GB RAM servers only)
+# faster-whisper>=1.1.0

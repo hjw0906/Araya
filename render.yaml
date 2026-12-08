@@ -1,0 +1,36 @@
+# Render Blueprint for Araya (아라야) — Configured for Render FREE Tier (Web Service)
+# Render Free tier supports Web Services (not Background Workers) with 512MB RAM, 0.1 CPU.
+# Araya binds 0.0.0.0:$PORT and serves GET /health (200 OK) automatically.
+services:
+  - type: web
+    name: araya-discord-voice-bot
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ENABLE_HEALTH_SERVER
+        value: "true"
+      - key: GEMINI_MODELS
+        value: gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash,gemini-2.0-flash-lite
+      - key: ALLOW_PAID_MODELS
+        value: "false"
+      - key: GEMINI_TTS_MODELS
+        value: gemini-2.5-flash-preview-tts
+      - key: GEMINI_TTS_VOICE
+        value: Leda
+      - key: WAKE_WORD
+        value: 아라야
+      - key: VOICE_LANGUAGE
+        value: ko-KR
+      - key: TTS_FALLBACK_ENABLED
+        value: "true"
+      - key: STT_ENGINE
+        value: google
+      - key: LOG_LEVEL
+        value: INFO
