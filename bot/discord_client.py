@@ -127,6 +127,7 @@ class ArayaBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         ensure_opus_loaded()
+        apply_voice_recv_dave_patch()
         removed = cleanup_temp_dir(self.settings.temp_audio_dir)
         if removed:
             logger.info("시작 전 잔여 임시 오디오 파일 %d개 정리 완료", removed)
