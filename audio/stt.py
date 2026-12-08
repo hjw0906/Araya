@@ -16,6 +16,27 @@ from utils.logger import get_logger
 
 logger = get_logger("araya.audio.stt")
 
+# 음성 전사는 지연이 생명입니다. Gemini 3.x는 thinking이 기본 ON이라 그대로 두면
+# 몇 초짜리 발화가 10초 이상 걸려 타임아웃되므로 thinking을 최소화합니다.
+_STT_THINKING_LEVEL = "low"
+
+
+def _build_stt_config() -> Optional[types.GenerateContentConfig]:
+    try:
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_level=_STT_THINKING_LEVEL)
+        )
+    except Exception:
+        return None
+
+
+def _looks_like_thinking_rejection(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(
+        key in msg
+        for key in ("THINKING", "INVALID_ARGUMENT", "400", "UNSUPPORTED", "INVALID VALUE")
+    )
+
 
 class SpeechToTextEngine:
     """Converts 16kHz 16-bit mono PCM audio into Korean text.
@@ -143,17 +164,35 @@ class SpeechToTextEngine:
             "다음 한국어 음성을 들리는 그대로 정확하게 받아적어 줘. "
             "설명이나 따옴표 없이 받아쓴 문장만 출력해. 알아들을 수 없으면 빈 문자열만 출력해."
         )
-        try:
-            response = await asyncio.wait_for(
+        contents = [
+            types.Part.from_text(text=prompt),
+            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+        ]
+        config = _build_stt_config()
+
+        async def _request(
+            cfg: Optional[types.GenerateContentConfig],
+        ) -> object:
+            return await asyncio.wait_for(
                 self._gemini_client.aio.models.generate_content(
                     model=model_name,
-                    contents=[
-                        types.Part.from_text(text=prompt),
-                        types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                    ],
+                    contents=contents,
+                    config=cfg,
                 ),
                 timeout=self.settings.stt_timeout_seconds,
             )
+
+        try:
+            try:
+                response = await _request(config)
+            except Exception as exc:
+                # thinking 설정을 거부하는 모델/구버전 SDK는 설정 없이 1회 재시도
+                if config is None or not _looks_like_thinking_rejection(exc):
+                    raise
+                logger.warning(
+                    "STT 모델이 thinking 설정을 거부 → 설정 없이 재시도: %s", exc
+                )
+                response = await _request(None)
             self._model_manager.record_success(model_name)
             return (getattr(response, "text", None) or "").strip() or None
         except Exception as exc:

@@ -32,6 +32,21 @@ ARAYA_TTS_STYLE_INSTRUCTION = (
 
 DEFAULT_PCM_MIME = "audio/L16;codec=pcm;rate=24000"
 
+# Gemini 3.8 TTS는 입력 텍스트를 '대본 그대로' 읽기 때문에 스타일 지시문을 본문에
+# 섮으면 그대로 낭독됩니다. 스타일은 speech_metadata.style로만 전달해야 합니다.
+ARAYA_TTS_STYLE_METADATA = (
+    "cheerful, friendly, warm youthful female voice, natural conversational pace, "
+    "clear Korean pronunciation"
+)
+
+# Gemini 3.8 TTS 모델은 Gemini API에서 generateContent의 speechConfig를 거부하고
+# Interactions API(response_format=audio)로만 음성 지정을 받아들입니다.
+_INTERACTIONS_TTS_MODEL_PREFIXES = ("gemini-3.8",)
+
+
+class _InteractionsUnsupported(Exception):
+    """설치된 SDK가 Interactions TTS API를 제공하지 않을 때 사용합니다."""
+
 
 @dataclass(frozen=True)
 class SynthesizedAudio:
@@ -171,6 +186,101 @@ class ArayaTTSEngine:
         return configs
 
     async def _call_gemini_tts(self, model_name: str, text: str) -> Tuple[bytes, str]:
+        if model_name.lower().startswith(_INTERACTIONS_TTS_MODEL_PREFIXES):
+            try:
+                return await self._call_interactions_tts(model_name, text)
+            except _InteractionsUnsupported as exc:
+                logger.warning(
+                    "Interactions TTS API를 사용할 수 없어 generateContent로 재시도 (model=%s): %s",
+                    model_name,
+                    exc,
+                )
+        return await self._call_generate_content_tts(model_name, text)
+
+    async def _call_interactions_tts(self, model_name: str, text: str) -> Tuple[bytes, str]:
+        """Gemini 3.8 TTS용 Interactions API 호출 (텍스트는 대본, 스타일은 메타데이터)."""
+        create = getattr(getattr(self.client.aio, "interactions", None), "create", None)
+        if not callable(create):
+            raise _InteractionsUnsupported("client.aio.interactions.create를 찾을 수 없습니다.")
+
+        try:
+            interaction = await asyncio.wait_for(
+                create(
+                    model=model_name,
+                    input=[
+                        {
+                            "type": "user_input",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": text,
+                                    "annotations": [
+                                        {
+                                            "type": "speech_metadata",
+                                            "style": ARAYA_TTS_STYLE_METADATA,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                    response_format={"type": "audio"},
+                    generation_config={
+                        "speech_config": [{"voice": self.settings.gemini_tts_voice}]
+                    },
+                ),
+                timeout=self.settings.gemini_tts_timeout_seconds,
+            )
+        except (AttributeError, TypeError, NotImplementedError) as exc:
+            raise _InteractionsUnsupported(str(exc)) from exc
+
+        audio = self._extract_interaction_audio(interaction)
+        if audio is not None:
+            return audio
+        raise RuntimeError(
+            f"Gemini TTS 모델 {model_name} Interactions 응답에 오디오 데이터가 없습니다."
+        )
+
+    @staticmethod
+    def _decode_audio_bytes(data: object) -> bytes:
+        if not data:
+            return b""
+        if isinstance(data, str):
+            try:
+                return base64.b64decode(data)
+            except Exception:
+                return b""
+        try:
+            return bytes(data)  # type: ignore[arg-type]
+        except Exception:
+            return b""
+
+    def _extract_interaction_audio(
+        self, interaction: object
+    ) -> Optional[Tuple[bytes, str]]:
+        """Interactions 응답에서 오디오(base64/bytes)를 찾아 (데이터, MIME)로 돌려줍니다."""
+        candidates: list[object] = []
+        output_audio = getattr(interaction, "output_audio", None)
+        if output_audio is not None:
+            candidates.append(output_audio)
+        for step in getattr(interaction, "steps", None) or []:
+            if getattr(step, "type", None) != "model_output":
+                continue
+            candidates.extend(getattr(step, "content", None) or [])
+
+        for item in candidates:
+            if getattr(item, "type", None) == "text":
+                continue
+            raw = self._decode_audio_bytes(getattr(item, "data", None))
+            if raw:
+                mime = getattr(item, "mime_type", None) or "audio/wav"
+                return raw, mime
+        return None
+
+    async def _call_generate_content_tts(
+        self, model_name: str, text: str
+    ) -> Tuple[bytes, str]:
+        """구형(2.5/3.1) TTS 모델용 generateContent 경로."""
         prompt = f"{ARAYA_TTS_STYLE_INSTRUCTION}{text}"
         last_exc: Optional[Exception] = None
 
