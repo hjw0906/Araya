@@ -10,7 +10,7 @@ from google import genai
 from google.genai import types
 
 from ai.conversation import ConversationManager, ConversationTurn
-from ai.model_manager import ErrorCategory, GeminiModelManager, classify_api_error
+from ai.model_manager import ErrorKind, GeminiModelManager, classify_api_error
 from config import Settings
 from utils.logger import get_logger
 
@@ -215,7 +215,7 @@ class GeminiAIClient:
                 except Exception as exc:
                     category, retry_hint = classify_api_error(exc)
 
-                    if category == ErrorCategory.NON_RECOVERABLE:
+                    if category == ErrorKind.NON_RECOVERABLE:
                         self.model_manager.record_failure(model_name, exc, category, retry_hint)
                         logger.error(
                             "인증 또는 잘못된 요청 오류로 재시도 중단 (model=%s): %s",
@@ -229,7 +229,7 @@ class GeminiAIClient:
                             exhausted=False,
                         )
 
-                    if category == ErrorCategory.TRANSIENT_SERVER and attempt < max_attempts:
+                    if category == ErrorKind.SERVER_TRANSIENT and attempt < max_attempts:
                         backoff = min(3.0, 0.8 * attempt)
                         logger.warning(
                             "Gemini 일시 오류 재시도 (%d/%d, model=%s, %.1f초 후): %s",
