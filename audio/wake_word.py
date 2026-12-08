@@ -31,6 +31,7 @@ DEFAULT_WAKE_ALIASES = (
     "아라야야",
     "어라야",
     "아라양",
+    "알아야",
 )
 
 _FALSE_POSITIVE_BLOCKLIST = {
