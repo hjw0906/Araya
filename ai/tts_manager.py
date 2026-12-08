@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from ai.model_manager import ErrorCategory, GeminiModelManager
+from ai.model_manager import ErrorKind, GeminiModelManager
 from utils.logger import get_logger
 
 logger = get_logger("araya.ai.tts_manager")
@@ -69,13 +69,19 @@ class TTSModelManager:
         self,
         model_name: str,
         exc: Exception,
-        category: Optional[ErrorCategory] = None,
+        category: Optional[ErrorKind] = None,
         retry_hint: Optional[float] = None,
-    ) -> ErrorCategory:
+    ) -> ErrorKind:
+        """Gemini TTS 모델 실패를 기록합니다.
+
+        `GeminiModelManager.record_failure`는 `kind=` 인자를 사용하므로 여기서는
+        반드시 위치/키워드 이름을 맞춰서 호출해야 합니다. (예전에는 `category=`로
+        호출해 TypeError가 발생했고, 그 예외가 TTS 파이프라인 전체를 죽였습니다.)
+        """
         return self.gemini_manager.record_failure(
-            model_name=model_name,
-            exc=exc,
-            category=category,
+            model_name,
+            exc,
+            category,
             retry_hint=retry_hint,
         )
 

@@ -17,11 +17,15 @@ services:
       - key: ENABLE_HEALTH_SERVER
         value: "true"
       - key: GEMINI_MODELS
-        value: gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash,gemini-2.0-flash-lite
+        value: gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite
+      - key: GEMINI_MAX_OUTPUT_TOKENS
+        value: "1024"
+      - key: GEMINI_THINKING_LEVEL
+        value: low
       - key: ALLOW_PAID_MODELS
         value: "false"
       - key: GEMINI_TTS_MODELS
-        value: gemini-2.5-flash-preview-tts
+        value: gemini-3.8-flash-tts,gemini-3.8-flash-lite-tts
       - key: GEMINI_TTS_VOICE
         value: Leda
       - key: WAKE_WORD

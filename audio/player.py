@@ -134,6 +134,15 @@ class GuildAudioPlayer:
                     safe_remove_file(audio.file_path)
                     continue
 
+                if not self._has_playable_file(audio):
+                    logger.warning(
+                        "TTS 파일이 비어 있어 재생을 건너뜁니다 (guild=%s, engine=%s)",
+                        self.guild_id,
+                        audio.engine,
+                    )
+                    safe_remove_file(audio.file_path)
+                    continue
+
                 self._recent_spoken.append(
                     SpokenEntry(text=chunk_text, spoken_at=time.monotonic())
                 )
@@ -154,10 +163,24 @@ class GuildAudioPlayer:
             self._is_speaking = False
             logger.info("TTS 재생 완료 (guild=%s)", self.guild_id)
 
+    @staticmethod
+    def _has_playable_file(audio: SynthesizedAudio) -> bool:
+        try:
+            return audio.file_path.exists() and audio.file_path.stat().st_size > 0
+        except OSError:
+            return False
+
     async def _play_single_file(self, audio: SynthesizedAudio) -> None:
         if not self.voice_client or not self.voice_client.is_connected():
             safe_remove_file(audio.file_path)
             return
+
+        # 다른 재생이 끝나기 직전이면 voice_client.play()가 ClientException을 던지며
+        # 소리가 통째로 사라지므로, 재생이 끝날 때까지 잠깐 기다립니다.
+        for _ in range(20):
+            if not self.voice_client.is_playing():
+                break
+            await asyncio.sleep(0.1)
 
         finished = asyncio.Event()
         playback_error: list[Optional[Exception]] = [None]
@@ -169,7 +192,9 @@ class GuildAudioPlayer:
                 self.loop.call_soon_threadsafe(finished.set)
 
         try:
-            source = discord.FFmpegPCMAudio(str(audio.file_path), options="-vn")
+            source = discord.FFmpegPCMAudio(
+                str(audio.file_path), options="-vn -loglevel error"
+            )
             self.voice_client.play(source, after=_after_play)
             await finished.wait()
             if playback_error[0] is not None:

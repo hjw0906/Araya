@@ -5,7 +5,8 @@ davey==0.1.6
 PyNaCl>=1.5.0
 
 # Google Gemini Official SDK (Text + Gemini TTS)
-google-genai>=1.14.0
+# Gemini 3.x TTS 모델은 SDK 2.25.0 이상이 필요합니다.
+google-genai>=2.25.0
 
 # Voice Activity Detection & Lightweight STT (fits inside Render Free 512MB RAM)
 webrtcvad-wheels>=2.0.14

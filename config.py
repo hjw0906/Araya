@@ -62,15 +62,19 @@ class Settings:
     # Gemini text generation models (priority order, free-tier eligible only by default)
     gemini_models: List[str] = field(
         default_factory=lambda: [
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
         ]
     )
     allow_paid_models: bool = False
     gemini_temperature: float = 0.8
-    gemini_max_output_tokens: int = 320
+    # Gemini 3.x는 기본적으로 thinking이 켜져 있고, max_output_tokens는
+    # thinking 토큰까지 포함합니다. 320처럼 작으면 MAX_TOKENS로 잘려서
+    # 빈 응답이 돌아오므로 넉넉히 잡고 thinking_level로 지연을 줄입니다.
+    gemini_max_output_tokens: int = 1024
+    gemini_thinking_level: str = "low"
     gemini_timeout_seconds: float = 25.0
     gemini_max_transient_retries: int = 2
     model_rate_limit_cooldown_seconds: float = 65.0
@@ -79,7 +83,8 @@ class Settings:
     # Gemini TTS models & voice settings
     gemini_tts_models: List[str] = field(
         default_factory=lambda: [
-            "gemini-2.5-flash-preview-tts",
+            "gemini-3.8-flash-tts",
+            "gemini-3.8-flash-lite-tts",
         ]
     )
     gemini_tts_voice: str = "Leda"
@@ -148,15 +153,18 @@ class Settings:
             gemini_models=_parse_list(
                 os.getenv("GEMINI_MODELS"),
                 [
-                    "gemini-2.5-flash",
-                    "gemini-2.5-flash-lite",
-                    "gemini-2.0-flash",
-                    "gemini-2.0-flash-lite",
+                    "gemini-3.8-flash",
+                    "gemini-3.6-flash",
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.1-flash-lite",
                 ],
             ),
             allow_paid_models=_parse_bool(os.getenv("ALLOW_PAID_MODELS"), False),
             gemini_temperature=_parse_float(os.getenv("GEMINI_TEMPERATURE"), 0.8),
-            gemini_max_output_tokens=_parse_int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS"), 320),
+            gemini_max_output_tokens=_parse_int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS"), 1024),
+            gemini_thinking_level=(
+                os.getenv("GEMINI_THINKING_LEVEL", "low").strip().lower() or "low"
+            ),
             gemini_timeout_seconds=_parse_float(os.getenv("GEMINI_TIMEOUT_SECONDS"), 25.0),
             gemini_max_transient_retries=_parse_int(
                 os.getenv("GEMINI_MAX_TRANSIENT_RETRIES"), 2
@@ -169,7 +177,7 @@ class Settings:
             ),
             gemini_tts_models=_parse_list(
                 os.getenv("GEMINI_TTS_MODELS"),
-                ["gemini-2.5-flash-preview-tts"],
+                ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"],
             ),
             gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Leda").strip() or "Leda",
             gemini_tts_timeout_seconds=_parse_float(

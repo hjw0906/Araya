@@ -15,11 +15,9 @@ from types import SimpleNamespace
 
 from ai.conversation import ConversationManager
 from ai.model_manager import (
-    ErrorCategory,
+    ErrorKind,
     GeminiModelManager,
     classify_api_error,
-    extract_retry_delay_seconds,
-    is_free_tier_eligible_model,
 )
 from ai.tts_manager import TTSModelManager
 from audio.vad import FRAME_BYTES_16K_MONO, UserUtteranceSegmenter, VoiceActivityDetector
@@ -101,6 +99,10 @@ class TestAudioUtilsAndVAD(unittest.TestCase):
         self.assertEqual(len(mono_16k), FRAME_BYTES_16K_MONO)
         self.assertAlmostEqual(compute_pcm16_rms(mono_16k), 1200.0, delta=2.0)
 
+    def test_korean_sentence_splitting_keeps_order(self) -> None:
+        chunks = split_korean_sentences("안녕! 오늘 뭐 해? 같이 놀자~", max_chunk_chars=120)
+        self.assertEqual(chunks, ["안녕! 오늘 뭐 해? 같이 놀자~"])
+
     def test_wav_wrapping_and_mime_rate(self) -> None:
         pcm = b"\x00\x00" * 160
         wav = pcm_to_wav_bytes(pcm, sample_rate=24000)
@@ -139,53 +141,112 @@ class TestAudioUtilsAndVAD(unittest.TestCase):
 
 
 class TestModelAndTTSManagers(unittest.TestCase):
-    def test_paid_model_guard_and_failover_recovery(self) -> None:
-        self.assertTrue(is_free_tier_eligible_model("gemini-2.5-flash"))
-        self.assertTrue(is_free_tier_eligible_model("gemini-2.5-flash-lite"))
-        self.assertFalse(is_free_tier_eligible_model("gemini-2.5-pro"))
-        self.assertFalse(is_free_tier_eligible_model("gemini-ultra"))
-
+    def test_paid_model_guard(self) -> None:
         mgr = GeminiModelManager(
-            models=[
-                "gemini-2.5-flash",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash-lite",
-            ],
+            models=["gemini-3.8-flash", "gemini-3.1-pro-preview"],
             allow_paid_models=False,
-            rate_limit_cooldown_seconds=1.0,
         )
-        self.assertEqual(mgr.priority_models, ["gemini-2.5-flash", "gemini-2.5-flash-lite"])
-        self.assertEqual(mgr.get_next_available_model(), "gemini-2.5-flash")
+        self.assertEqual(mgr.models[0], "gemini-3.8-flash")
+        self.assertNotIn("gemini-3.1-pro-preview", mgr.models)
 
-        err = FakeAPIError("429 RESOURCE_EXHAUSTED retryDelay: '10s'", code=429, status="RESOURCE_EXHAUSTED")
-        cat, hint = classify_api_error(err)
-        self.assertEqual(cat, ErrorCategory.RATE_LIMIT_RPM)
+    def test_legacy_model_migration(self) -> None:
+        mgr = GeminiModelManager(models=["gemini-2.5-flash"], free_tier_only=False)
+        self.assertEqual(mgr.models, ["gemini-3.5-flash-lite"])
+
+    def test_error_classification(self) -> None:
+        err = FakeAPIError("429 RESOURCE_EXHAUSTED retryDelay: '10s'", code=429)
+        kind, hint = classify_api_error(err)
+        self.assertEqual(kind, ErrorKind.RATE_LIMIT_MINUTE)
         self.assertEqual(hint, 10.0)
-        self.assertEqual(extract_retry_delay_seconds("retryDelay: '12.5s'"), 12.5)
 
-        mgr.record_failure("gemini-2.5-flash", err, cat, retry_hint=0.05)
-        self.assertEqual(mgr.get_next_available_model(), "gemini-2.5-flash-lite")
+        daily = FakeAPIError("429 RESOURCE_EXHAUSTED RequestsPerDay quota exceeded", code=429)
+        self.assertEqual(classify_api_error(daily)[0], ErrorKind.RATE_LIMIT_DAILY)
 
-        stats = mgr.get_stats("gemini-2.5-flash")
-        assert stats is not None
-        stats.cooldown_until = time.time() - 1.0
-        self.assertEqual(mgr.get_next_available_model(), "gemini-2.5-flash")
+        self.assertEqual(classify_api_error(FakeAPIError("503 UNAVAILABLE"))[0], ErrorKind.SERVER_TRANSIENT)
+        self.assertEqual(
+            classify_api_error(FakeAPIError("404 NOT_FOUND: model not found"))[0],
+            ErrorKind.MODEL_UNAVAILABLE,
+        )
 
-    def test_non_recoverable_error_classification(self) -> None:
-        err = FakeAPIError("API_KEY_INVALID", code=401)
-        cat, _ = classify_api_error(err)
-        self.assertEqual(cat, ErrorCategory.NON_RECOVERABLE)
+        # API 키 오류만 즉시 중단 대상
+        self.assertEqual(
+            classify_api_error(FakeAPIError("API_KEY_INVALID", code=401))[0],
+            ErrorKind.NON_RECOVERABLE,
+        )
 
-    def test_separate_tts_manager_and_edge_toggle(self) -> None:
+        # 잘못된 요청(400)은 전체 중단이 아니라 다음 모델로 넘어가야 합니다.
+        self.assertEqual(
+            classify_api_error(FakeAPIError("400 INVALID_ARGUMENT: bad config"))[0],
+            ErrorKind.REQUEST_REJECTED,
+        )
+
+    def test_failover_moves_to_next_model_on_bad_request(self) -> None:
+        async def _run() -> None:
+            mgr = GeminiModelManager(
+                models=["model-a", "model-b"],
+                free_tier_only=False,
+                request_rejected_cooldown_seconds=0.05,
+            )
+            calls: list[str] = []
+
+            async def call_fn(model_name: str) -> str:
+                calls.append(model_name)
+                if model_name == "model-a":
+                    raise FakeAPIError("400 INVALID_ARGUMENT: bad config", code=400)
+                return "정상 응답"
+
+            result, used = await mgr.execute_with_fallback(call_fn)
+            self.assertEqual(result, "정상 응답")
+            self.assertEqual(used, "model-b")
+            self.assertEqual(calls, ["model-a", "model-b"])
+
+        asyncio.run(_run())
+
+    def test_rate_limit_cooldown_rotates_and_recovers(self) -> None:
+        mgr = GeminiModelManager(
+            models=["model-a", "model-b"],
+            free_tier_only=False,
+            rate_limit_cooldown_seconds=600.0,
+            revive_interval_seconds=0.0,
+        )
+        self.assertEqual(mgr.get_next_available_model(), "model-a")
+
+        err = FakeAPIError("429 RESOURCE_EXHAUSTED retryDelay: '30s'", code=429)
+        kind, hint = classify_api_error(err)
+        mgr.record_failure("model-a", err, kind, retry_hint=hint)
+        self.assertEqual(mgr.get_next_available_model(), "model-b")
+
+        mgr.reset_all_cooldowns()
+        self.assertEqual(mgr.get_next_available_model(), "model-a")
+
+        for name in ("model-a", "model-b"):
+            mgr.record_failure(name, err, kind, retry_hint=30.0)
+        self.assertIsNone(mgr.get_next_available_model())
+        self.assertTrue(mgr.revive_if_all_dead())
+        self.assertEqual(mgr.get_next_available_model(), "model-a")
+
+    def test_tts_manager_failure_recording_does_not_raise(self) -> None:
         tts_mgr = TTSModelManager(
-            tts_models=["gemini-2.5-flash-preview-tts"],
+            tts_models=["gemini-3.8-flash-tts"],
             edge_fallback_enabled=False,
         )
         self.assertFalse(tts_mgr.edge_fallback_enabled)
-        self.assertEqual(tts_mgr.get_available_gemini_tts_models(), ["gemini-2.5-flash-preview-tts"])
-        tts_mgr.record_gemini_success("gemini-2.5-flash-preview-tts")
+        # 지정한 모델이 최우선이고, 무료 티어 TTS 폴백 풀이 뒤에 자동 보강됩니다.
+        self.assertEqual(tts_mgr.get_available_gemini_tts_models()[0], "gemini-3.8-flash-tts")
+
+        tts_mgr.record_gemini_success("gemini-3.8-flash-tts")
+        err = FakeAPIError("429 RESOURCE_EXHAUSTED", code=429)
+        kind, hint = classify_api_error(err)
+        # 예전 코드는 여기서 TypeError를 올려 TTS 파이프라인 전체를 죽였습니다.
+        recorded = tts_mgr.record_gemini_failure("gemini-3.8-flash-tts", err, kind, hint)
+        self.assertEqual(recorded, kind)
+        # 실패한 모델만 쿨다운되고 나머지 무료 TTS 모델로 로테이션은 계속됩니다.
+        self.assertEqual(tts_mgr.get_available_gemini_tts_models(), ["gemini-3.8-flash-lite-tts"])
+
         summary = tts_mgr.get_summary()
-        self.assertEqual(summary["gemini_tts"][0]["success_count"], 1)
+        self.assertEqual(summary["gemini_tts"][0]["successes"], 1)
+        self.assertEqual(summary["gemini_tts"][0]["failures"], 1)
+        self.assertEqual(summary["edge_tts"]["enabled"], False)
 
 
 class TestConversationIsolationAndLogger(unittest.TestCase):

@@ -54,6 +54,51 @@ class GenerationResult:
     exhausted: bool = False
 
 
+def _looks_like_config_error(exc: Exception) -> bool:
+    """생성 설정(thinking_config 등)을 지원하지 않아 나는 400 오류인지 판별합니다."""
+    msg = str(exc).upper()
+    return any(
+        key in msg
+        for key in (
+            "INVALID_ARGUMENT",
+            "400",
+            "UNKNOWN FIELD",
+            "UNSUPPORTED",
+            "THINKING",
+            "INVALID VALUE",
+        )
+    )
+
+
+# Gemini 3.x는 thinking을 완전히 끌 수 없으므로 'off' 계열 값은 최소 단계로 매핑합니다.
+# (None을 돌려주면 SDK 기본값 = thinking ON이 되어 '끔' 설정이 무시됩니다.)
+_THINKING_LEVEL_ALIASES = {
+    "off": "minimal",
+    "none": "minimal",
+    "disabled": "minimal",
+    "0": "minimal",
+}
+
+
+def _build_thinking_config(level: str) -> Optional[types.ThinkingConfig]:
+    """SDK 버전에 맞는 thinking 설정을 생성합니다 (미지원이면 None).
+
+    - Gemini 3.x : thinking_level (minimal/low/medium/high)
+    - thinking_level을 모르는 구버전 SDK : thinking_budget=0 (끔)
+    """
+    level = (level or "").strip().lower()
+    if not level:
+        return None
+    level = _THINKING_LEVEL_ALIASES.get(level, level)
+
+    for kwargs in ({"thinking_level": level}, {"thinking_budget": 0}):
+        try:
+            return types.ThinkingConfig(**kwargs)  # type: ignore[arg-type]
+        except Exception:
+            continue
+    return None
+
+
 class GeminiAIClient:
     """Async Google Gen AI SDK wrapper with failover, retries, and memory continuity."""
 
@@ -68,6 +113,9 @@ class GeminiAIClient:
         self.model_manager = model_manager
         self.conversation_manager = conversation_manager
         self.client = client or genai.Client(api_key=settings.gemini_api_key)
+        self._thinking_config = _build_thinking_config(
+            getattr(settings, "gemini_thinking_level", "low")
+        )
 
     def _build_system_instruction(self, user_display_name: str, summary: str) -> str:
         parts = [ARAYA_SYSTEM_PROMPT]
@@ -99,28 +147,66 @@ class GeminiAIClient:
         )
         return contents
 
+    def _build_config(
+        self,
+        system_instruction: str,
+        max_output_tokens: Optional[int],
+        thinking_config: Optional[types.ThinkingConfig] = None,
+    ) -> types.GenerateContentConfig:
+        kwargs: dict = {
+            "system_instruction": system_instruction,
+            "temperature": self.settings.gemini_temperature,
+            "max_output_tokens": max_output_tokens or self.settings.gemini_max_output_tokens,
+        }
+        if thinking_config is not None:
+            try:
+                return types.GenerateContentConfig(thinking_config=thinking_config, **kwargs)
+            except Exception as exc:
+                # thinking_config 필드를 모르는 SDK는 pydantic ValidationError를 던집니다.
+                logger.debug("thinking_config를 지원하지 않는 SDK → 설정 없이 요청 구성: %s", exc)
+        return types.GenerateContentConfig(**kwargs)
+
     async def _call_model_once(
         self,
         model_name: str,
         contents: List[types.Content],
         system_instruction: str,
         max_output_tokens: Optional[int] = None,
+        thinking_level: Optional[str] = None,
     ) -> str:
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            temperature=self.settings.gemini_temperature,
-            max_output_tokens=max_output_tokens or self.settings.gemini_max_output_tokens,
+        thinking_config = (
+            self._thinking_config
+            if thinking_level is None
+            else _build_thinking_config(thinking_level)
         )
+        config = self._build_config(system_instruction, max_output_tokens, thinking_config)
 
-        coro = self.client.aio.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=config,
-        )
-        response = await asyncio.wait_for(
-            coro,
-            timeout=self.settings.gemini_timeout_seconds,
-        )
+        try:
+            response = await asyncio.wait_for(
+                self.client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout=self.settings.gemini_timeout_seconds,
+            )
+        except Exception as exc:
+            # thinking 설정을 지원하지 않는 모델/구버전 SDK 대비: 설정 없이 1회 재시도
+            if thinking_config is None or not _looks_like_config_error(exc):
+                raise
+            logger.warning(
+                "%s 모델이 thinking 설정을 거부 → thinking 없이 재시도: %s", model_name, exc
+            )
+            response = await asyncio.wait_for(
+                self.client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=self._build_config(
+                        system_instruction, max_output_tokens, None
+                    ),
+                ),
+                timeout=self.settings.gemini_timeout_seconds,
+            )
 
         text = getattr(response, "text", None)
         if not text:
@@ -139,8 +225,18 @@ class GeminiAIClient:
 
         cleaned = (text or "").strip()
         if not cleaned:
-            raise RuntimeError(f"모델 {model_name}이 빈 응답을 반환했습니다.")
+            reason = self._extract_finish_reason(response)
+            raise RuntimeError(
+                f"모델 {model_name}이 빈 응답을 반환했습니다. (finish_reason={reason or 'NONE'})"
+            )
         return cleaned
+
+    def _extract_finish_reason(self, response: object) -> str:
+        for cand in getattr(response, "candidates", None) or []:
+            reason = getattr(cand, "finish_reason", None)
+            if reason:
+                return str(getattr(reason, "name", reason))
+        return ""
 
     async def generate_reply(
         self,
@@ -156,10 +252,15 @@ class GeminiAIClient:
 
         attempted: set[str] = set()
         previous_model: Optional[str] = None
+        revived = False
 
         while True:
             model_name = self.model_manager.get_next_available_model(exclude=attempted)
             if model_name is None:
+                # 모든 모델이 쿨다운이면 일정 간격으로 한 번 자동 복구를 시도합니다.
+                if not revived and self.model_manager.revive_if_all_dead():
+                    revived = True
+                    continue
                 logger.error(
                     "모든 무료 Gemini 텍스트 모델이 현재 사용 불가 상태입니다. (시도함: %s)",
                     ", ".join(attempted) or "없음",
@@ -216,9 +317,10 @@ class GeminiAIClient:
                     category, retry_hint = classify_api_error(exc)
 
                     if category == ErrorKind.NON_RECOVERABLE:
+                        # API 키/인증 오류만 전체 중단하고, 그 외 오류는 다음 모델로 넘어갑니다.
                         self.model_manager.record_failure(model_name, exc, category, retry_hint)
                         logger.error(
-                            "인증 또는 잘못된 요청 오류로 재시도 중단 (model=%s): %s",
+                            "인증 오류로 텍스트 생성 중단 (model=%s): %s",
                             model_name,
                             exc,
                         )
@@ -253,7 +355,11 @@ class GeminiAIClient:
         """Compress pruned conversation turns into a short Korean memory note."""
         model_name = self.model_manager.get_next_available_model()
         if not model_name:
-            return None
+            if not self.model_manager.revive_if_all_dead():
+                return None
+            model_name = self.model_manager.get_next_available_model()
+            if not model_name:
+                return None
 
         dialogue = "\n".join(
             f"{'사용자' if role == 'user' else '아라야'}: {text}"
@@ -271,11 +377,14 @@ class GeminiAIClient:
             types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
         ]
         try:
+            # 요약은 짧지만 thinking 토큰까지 같은 출력 한도에 포함되므로
+            # 160처럼 작게 잡으면 빈 응답이 되어 요약이 조용히 사라집니다.
             summary_text = await self._call_model_once(
                 model_name=model_name,
                 contents=contents,
                 system_instruction="너는 대화 문맥을 간결하게 요약하는 도우미다.",
-                max_output_tokens=160,
+                max_output_tokens=512,
+                thinking_level="minimal",
             )
             self.model_manager.record_success(model_name)
             return summary_text

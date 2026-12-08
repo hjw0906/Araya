@@ -35,7 +35,8 @@ class ErrorKind(Enum):
     SERVER_TRANSIENT = "server_transient"     # 500/503/504 일시 장애
     TRANSIENT_SERVER = "server_transient"     # 하위 호환 별칭 (SERVER_TRANSIENT와 동일)
     MODEL_UNAVAILABLE = "model_unavailable"   # 404 / 종료됨 / 무료 티어 미지원 모델
-    NON_RECOVERABLE = "non_recoverable"       # 잘못된 API 키, 잘못된 요청 등 (즉시 중단)
+    REQUEST_REJECTED = "request_rejected"     # 400 잘못된 파라미터/미지원 옵션 → 이 모델만 건너뛰고 로테이션 계속
+    NON_RECOVERABLE = "non_recoverable"       # 잘못된 API 키/인증 오류만 (즉시 중단)
 
 
 # 하위 호환 별칭 (다른 모듈에서 ErrorCategory로 import하는 경우 지원)
@@ -57,34 +58,36 @@ _PAID_MODEL_MARKERS = (
     "computer-use",
 )
 
-# 무료 티어 기본 모델 풀 (우선순위 순)
+# 무료 티어 기본 모델 풀 (우선순위 순, 실제 존재하는 Gemini 3.x 모델 ID만 사용)
 _FREE_TIER_TEXT_MODELS: List[str] = [
     "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-4-hydrogen",
+    "gemini-3-flash-preview",
 ]
 
 _FREE_TIER_TTS_MODELS: List[str] = [
-    "gemini-3.8-flash-lite-tts",
     "gemini-3.8-flash-tts",
+    "gemini-3.8-flash-lite-tts",
 ]
 
 # 종료되었거나 신규/무료 프로젝트 접근이 막힌 구버전 모델 자동 치환 맵
+# (Gemini 공식 deprecation 안내의 권장 대체 모델 기준)
 _LEGACY_MODEL_REPLACEMENTS: Dict[str, str] = {
-    "gemini-2.5-flash": "gemini-3.8-flash",
-    "gemini-2.5-flash-lite": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite": "gemini-3.1-flash-lite",
     "gemini-2.5-pro": "gemini-3.8-flash",
     "gemini-2.0-flash": "gemini-3.6-flash",
     "gemini-2.0-flash-lite": "gemini-3.1-flash-lite",
-    "gemini-2.0-flash-exp": "gemini-3.8-flash",
+    "gemini-2.0-flash-exp": "gemini-3.6-flash",
     "gemini-1.5-flash": "gemini-3.5-flash-lite",
     "gemini-1.5-pro": "gemini-3.8-flash",
-    "gemini-3-flash-preview": "gemini-3.8-flash",
-    "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-tts",
+    "gemini-2.5-flash-tts": "gemini-3.8-flash-tts",
+    "gemini-2.5-flash-lite-preview-tts": "gemini-3.8-flash-lite-tts",
     "gemini-2.5-pro-preview-tts": "gemini-3.8-flash-tts",
-    "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-lite-tts",
+    "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-tts",
 }
 
 
@@ -196,7 +199,7 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
     )):
         return ErrorKind.SERVER_TRANSIENT, retry_hint
 
-    # 4. 모델 미존재 / 지원 안 함 / 종료됨 / 무료 티어 제한 (404, 403 일부)
+    # 4. 모델 미존재 / 지원 안 함 / 접근 권한 없음 (404, 403) → 해당 모델만 제외
     if any(k in upper for k in (
         "404",
         "NOT_FOUND",
@@ -206,13 +209,30 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
         "DEPRECATED",
         "SHUTDOWN",
         "RETIRED",
+        "403",
+        "PERMISSION_DENIED",
         "FREE TIER",
         "BILLING ACCOUNT",
     )):
         return ErrorKind.MODEL_UNAVAILABLE, None
 
-    # 5. 기타 (400 잘못된 파라미터, 안전 필터 차단 등)
-    return ErrorKind.NON_RECOVERABLE, None
+    # 5. 요청 파라미터 문제 (400 INVALID_ARGUMENT 등)
+    #    → 사람이 개입해야 하는 오류가 아니라 '이 모델이 이 요청을 거부한 것'이므로
+    #      로테이션을 멈추지 않고 다음 모델로 계속 넘어갑니다.
+    if any(k in upper for k in (
+        "400",
+        "INVALID_ARGUMENT",
+        "BAD_REQUEST",
+        "INVALID REQUEST",
+        "UNSUPPORTED",
+        "INVALID VALUE",
+        "SAFETY",
+    )):
+        return ErrorKind.REQUEST_REJECTED, None
+
+    # 6. 그 외 알 수 없는 오류도 로테이션을 멈추지 않도록 모델 단위로 처리합니다.
+    #    (NON_RECOVERABLE은 API 키/인증 오류 전용)
+    return ErrorKind.REQUEST_REJECTED, None
 
 
 @dataclass
@@ -258,6 +278,9 @@ class GeminiModelManager:
         server_error_cooldown_seconds: float = 15.0,
         transient_cooldown_seconds: Optional[float] = None,
         transient_error_cooldown_seconds: Optional[float] = None,
+        model_unavailable_cooldown_seconds: float = 21600.0,
+        request_rejected_cooldown_seconds: float = 300.0,
+        revive_interval_seconds: float = 600.0,
         allow_paid_models: bool = False,
         manager_label: Optional[str] = None,
         label: Optional[str] = None,
@@ -290,6 +313,10 @@ class GeminiModelManager:
                 else server_error_cooldown_seconds
             )
         )
+        self.model_unavailable_cooldown_seconds = float(model_unavailable_cooldown_seconds)
+        self.request_rejected_cooldown_seconds = float(request_rejected_cooldown_seconds)
+        self.revive_interval_seconds = float(revive_interval_seconds)
+        self._last_revive_at = 0.0
         self.free_tier_only = free_tier_only and not allow_paid_models
 
         if extra_kwargs:
@@ -426,8 +453,20 @@ class GeminiModelManager:
         exc: Exception,
         kind: Optional[ErrorKind] = None,
         retry_hint: Optional[float] = None,
+        **compat_kwargs: Any,
     ) -> ErrorKind:
-        """실패를 기록하고 에러 유형에 따라 모델 쿨다운/비활성화를 설정합니다."""
+        """실패를 기록하고 에러 유형에 따라 모델 쿨다운을 설정합니다.
+
+        하위 호환: `category=` (또는 `error_kind=`) 키워드로 호출해도 동작합니다.
+        (TTS 매니저가 오랫동안 이 이름으로 호출해 왔습니다.)
+        """
+        if kind is None:
+            for alias in ("category", "error_kind", "error_category"):
+                candidate = compat_kwargs.get(alias)
+                if isinstance(candidate, ErrorKind):
+                    kind = candidate
+                    break
+
         if kind is None:
             kind, retry_hint = classify_api_error(exc)
         elif retry_hint is None:
@@ -471,13 +510,25 @@ class GeminiModelManager:
             )
 
         elif kind == ErrorKind.MODEL_UNAVAILABLE:
-            stats.permanently_disabled = True
+            # 영구 비활성화 대신 긴 쿨다운을 사용해, 모델이 실제로 되살아나면
+            # 봇을 재시작하지 않아도 자동으로 로테이션에 복귀하도록 합니다.
+            cooldown = self.model_unavailable_cooldown_seconds
+            stats.cooldown_until = max(stats.cooldown_until, now + cooldown)
             logger.error(
-                f"[{self.label}] '{model_name}' 사용 불가(404/무료 티어 제한) → 비활성화 처리: {exc}"
+                f"[{self.label}] '{model_name}' 사용 불가(404/403/무료 티어 제한) → "
+                f"{cooldown / 3600:.1f}시간 쿨다운 후 재시도: {exc}"
+            )
+
+        elif kind == ErrorKind.REQUEST_REJECTED:
+            cooldown = (retry_hint + 1.0) if retry_hint else self.request_rejected_cooldown_seconds
+            stats.cooldown_until = max(stats.cooldown_until, now + cooldown)
+            logger.warning(
+                f"[{self.label}] '{model_name}' 요청 거부(400/파라미터) → "
+                f"{cooldown:.0f}초 쿨다운 후 다음 모델로 계속 진행: {exc}"
             )
 
         else:
-            logger.error(f"[{self.label}] '{model_name}' 복구 불가 에러: {exc}")
+            logger.error(f"[{self.label}] '{model_name}' 복구 불가(인증) 에러: {exc}")
 
         return kind
 
@@ -543,6 +594,31 @@ class GeminiModelManager:
 
         assert last_exc is not None
         raise last_exc
+
+    def revive_if_all_dead(self) -> bool:
+        """모든 모델이 쿨다운에 걸려 아무것도 못 쓰는 상태를 자동 복구합니다.
+
+        일정 간격(기본 10분)으로만 동작하므로 무한 재시도 루프가 되지 않습니다.
+        """
+        if any(s.is_available for s in self._stats.values()):
+            return False
+
+        now = time.monotonic()
+        if now < self._last_revive_at + self.revive_interval_seconds:
+            return False
+
+        self._last_revive_at = now
+        for s in self._stats.values():
+            s.cooldown_until = 0.0
+            s.permanently_disabled = False
+        logger.warning(
+            f"[{self.label}] 모든 모델이 쿨다운 상태 → 자동 복구를 위해 쿨다운을 초기화합니다"
+        )
+        return True
+
+    def get_all_stats(self) -> List[dict]:
+        """`get_detailed_stats`의 하위 호환 별칭 (TTS 매니저 요약용)."""
+        return self.get_detailed_stats()
 
     def get_status_summary(self) -> str:
         """디스코드 명령어(!모델 등)에서 표시할 간결한 상태 문자열."""
