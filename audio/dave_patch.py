@@ -15,6 +15,12 @@ except ImportError:
 PCM_SILENCE_20MS = b"\x00" * 3840
 
 
+def _get_voice_client(decoder: object) -> object:
+    router = getattr(decoder, "router", None)
+    sink = getattr(router, "sink", None) or getattr(decoder, "sink", None)
+    return getattr(sink, "voice_client", None)
+
+
 def _resolve_user_id(decoder: object, vc: object, state: object) -> Optional[int]:
     cached = getattr(decoder, "_cached_id", None)
     if cached is not None:
@@ -56,7 +62,7 @@ def apply_voice_recv_dave_patch() -> bool:
 
         payload = getattr(packet, "decrypted_data", None)
         if payload and len(payload) > 3 and payload != OPUS_SILENCE:
-            vc = getattr(getattr(self, "sink", None), "voice_client", None)
+            vc = _get_voice_client(self)
             state = getattr(vc, "_connection", None) if vc is not None else None
             dave_session = getattr(state, "dave_session", None) if state is not None else None
             dave_version = getattr(state, "dave_protocol_version", 0) if state is not None else 0
