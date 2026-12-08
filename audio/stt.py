@@ -156,9 +156,6 @@ class SpeechToTextEngine:
     async def _transcribe_gemini(self, wav_bytes: bytes) -> Optional[str]:
         if self._gemini_client is None or self._model_manager is None:
             return None
-        model_name = self._model_manager.get_next_available_model()
-        if not model_name:
-            return None
 
         prompt = (
             "다음 한국어 음성을 들리는 그대로 정확하게 받아적어 줘. "
@@ -170,32 +167,45 @@ class SpeechToTextEngine:
         ]
         config = _build_stt_config()
 
-        async def _request(
-            cfg: Optional[types.GenerateContentConfig],
-        ) -> object:
-            return await asyncio.wait_for(
-                self._gemini_client.aio.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=cfg,
-                ),
-                timeout=self.settings.stt_timeout_seconds,
-            )
+        attempted: set[str] = set()
+        revived = False
+        while True:
+            model_name = self._model_manager.get_next_available_model(exclude=attempted)
+            if model_name is None:
+                if not revived and self._model_manager.revive_if_all_dead():
+                    revived = True
+                    continue
+                return None
+            attempted.add(model_name)
 
-        try:
-            try:
-                response = await _request(config)
-            except Exception as exc:
-                # thinking 설정을 거부하는 모델/구버전 SDK는 설정 없이 1회 재시도
-                if config is None or not _looks_like_thinking_rejection(exc):
-                    raise
-                logger.warning(
-                    "STT 모델이 thinking 설정을 거부 → 설정 없이 재시도: %s", exc
+            async def _request(
+                cfg: Optional[types.GenerateContentConfig],
+                _model: str = model_name,
+            ) -> object:
+                return await asyncio.wait_for(
+                    self._gemini_client.aio.models.generate_content(
+                        model=_model,
+                        contents=contents,
+                        config=cfg,
+                    ),
+                    timeout=self.settings.stt_timeout_seconds,
                 )
-                response = await _request(None)
-            self._model_manager.record_success(model_name)
-            return (getattr(response, "text", None) or "").strip() or None
-        except Exception as exc:
-            category, retry_hint = classify_api_error(exc)
-            self._model_manager.record_failure(model_name, exc, category, retry_hint)
-            return None
+
+            try:
+                try:
+                    response = await _request(config)
+                except Exception as exc:
+                    # thinking 설정을 거부하는 모델/구버전 SDK는 설정 없이 1회 재시도
+                    if config is None or not _looks_like_thinking_rejection(exc):
+                        raise
+                    logger.warning(
+                        "STT 모델이 thinking 설정을 거부 → 설정 없이 재시도: %s", exc
+                    )
+                    response = await _request(None)
+                self._model_manager.record_success(model_name)
+                return (getattr(response, "text", None) or "").strip() or None
+            except Exception as exc:
+                category, retry_hint = classify_api_error(exc)
+                self._model_manager.record_failure(model_name, exc, category, retry_hint)
+                # 다음 가용 모델로 계속 시도
+                continue
