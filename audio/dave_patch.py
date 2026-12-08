@@ -60,7 +60,6 @@ def _resolve_user_id(decoder: object, vc: object, state: object) -> Optional[int
 
 
 def _strip_rtp_extension_if_present(payload: bytes) -> bytes:
-    """Strip unparsed RFC 5285 RTP header extension prefix if present before DAVE frame."""
     if len(payload) > 4 and payload[:2] in (b"\xbe\xde", b"\x10\x00"):
         ext_words = struct.unpack(">H", payload[2:4])[0]
         offset = 4 + (ext_words * 4)
@@ -102,26 +101,24 @@ def apply_voice_recv_dave_patch() -> bool:
                         packet.decrypted_data = bytes(decrypted) if decrypted else OPUS_SILENCE
                         if not getattr(self, "_logged_decrypt_ok", False):
                             self._logged_decrypt_ok = True
-                            logger.info(
-                                "DAVE 오디오 복호화 성공 확인 (user=%s, stripped=%s)",
-                                user_id,
-                                len(candidate) != len(raw),
-                            )
+                            logger.info("DAVE 오디오 복호화 성공 확인 (user=%s)", user_id)
                     except Exception as exc:
-                        err_msg = str(exc)
                         err_count = getattr(self, "_decrypt_err_count", 0) + 1
                         self._decrypt_err_count = err_count
-                        last_err = getattr(self, "_last_decrypt_err", None)
-
-                        if err_msg != last_err or err_count % 50 == 1:
-                            self._last_decrypt_err = err_msg
+                        if err_count % 50 == 1:
+                            group_users = []
+                            try:
+                                group_users = dave_session.get_user_ids()
+                            except Exception:
+                                pass
                             logger.warning(
-                                "DAVE 복호화 예외 (user=%s, count=%d, len=%d, fafa=%s): %s",
+                                "DAVE 복호화 예외 (user=%s, count=%d, ready=%s, privacy=%s, group_users=%s): %s",
                                 user_id,
                                 err_count,
-                                len(candidate),
-                                candidate.endswith(DAVE_MAGIC_FOOTER),
-                                err_msg,
+                                getattr(dave_session, "ready", None),
+                                getattr(dave_session, "voice_privacy_code", None),
+                                group_users,
+                                exc,
                             )
                         packet.decrypted_data = OPUS_SILENCE
 
