@@ -181,6 +181,19 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
         )):
             return ErrorKind.MODEL_UNAVAILABLE, None
 
+        # 무료 티어 일일 할당량(RPD) 소진 판별
+        if any(k in upper for k in (
+            "FREE TIER",
+            "FREE_TIER",
+            "FREE-TIER",
+            "GENERATE_CONTENT_FREE_TIER",
+        )):
+            return ErrorKind.RATE_LIMIT_DAILY, retry_hint
+
+        # retryDelay가 매우 길면 일일 할당량 소진으로 간주합니다.
+        if retry_hint is not None and retry_hint >= 300.0:
+            return ErrorKind.RATE_LIMIT_DAILY, retry_hint
+
         return ErrorKind.RATE_LIMIT_MINUTE, retry_hint
 
     # 3. 5xx 서버 일시 장애 / 과부하 / 타임아웃 / 빈 응답
@@ -247,10 +260,13 @@ class ModelStats:
     cooldown_until: float = 0.0
     last_error: str = ""
     permanently_disabled: bool = False
+    daily_exhausted: bool = False
 
     @property
     def is_available(self) -> bool:
         if self.permanently_disabled:
+            return False
+        if self.daily_exhausted and time.monotonic() < self.cooldown_until:
             return False
         return time.monotonic() >= self.cooldown_until
 
@@ -445,6 +461,7 @@ class GeminiModelManager:
         stats.requests += 1
         stats.successes += 1
         stats.last_error = ""
+        stats.daily_exhausted = False
         if model_name in self._models:
             self._current_index = self._models.index(model_name)
 
@@ -493,6 +510,7 @@ class GeminiModelManager:
 
         elif kind == ErrorKind.RATE_LIMIT_DAILY:
             stats.rate_limits += 1
+            stats.daily_exhausted = True
             if retry_hint:
                 cooldown = retry_hint + 5.0
             else:
@@ -609,11 +627,20 @@ class GeminiModelManager:
             return False
 
         self._last_revive_at = now
+        revived_any = False
         for s in self._stats.values():
+            if s.daily_exhausted:
+                continue
             s.cooldown_until = 0.0
             s.permanently_disabled = False
+            revived_any = True
+        if not revived_any:
+            logger.warning(
+                f"[{self.label}] 일일 할당량이 소진된 모델만 남아 자동 복구를 건너뜁니다"
+            )
+            return False
         logger.warning(
-            f"[{self.label}] 모든 모델이 쿨다운 상태 → 자동 복구를 위해 쿨다운을 초기화합니다"
+            f"[{self.label}] 쿨다운 모델 자동 복구를 위해 쿨다운을 초기화합니다"
         )
         return True
 
@@ -665,4 +692,5 @@ class GeminiModelManager:
         for s in self._stats.values():
             s.cooldown_until = 0.0
             s.permanently_disabled = False
+            s.daily_exhausted = False
         logger.info(f"[{self.label}] 모든 모델 쿨다운/비활성화 초기화 완료")
