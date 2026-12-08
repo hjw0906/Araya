@@ -157,17 +157,8 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
         "RATE_LIMIT",
         "TOO MANY REQUESTS",
     )):
-        # 무료 티어에서 해당 모델 자체의 할당량이 0인 경우 (유료 전용 모델 등)
-        if any(k in upper for k in (
-            "LIMIT: 0",
-            "LIMIT:0",
-            "FREE TIER",
-            "BILLING ACCOUNT",
-            "NOT AVAILABLE ON THE FREE",
-        )):
-            return ErrorKind.MODEL_UNAVAILABLE, None
-
-        # 일일 할당량(RPD) 소진 판별
+        # 일일 할당량(RPD) 소진 판별 — 일반적인 무료 티어 일일 한도 초과도
+        # 여기에 해당하므로, "FREE TIER" 같은 일반 문구보다 먼저 판별합니다.
         if any(k in upper for k in (
             "PERDAY",
             "PER_DAY",
@@ -177,8 +168,18 @@ def classify_api_error(exc: Exception) -> Tuple[ErrorKind, Optional[float]]:
             "REQUESTSPERDAY",
             "REQUESTS_PER_DAY",
             "PER_MODEL_PER_DAY",
+            "PER DAY LIMIT",
         )):
             return ErrorKind.RATE_LIMIT_DAILY, retry_hint
+
+        # 무료 티어에서 해당 모델 자체의 할당량이 0인 경우 (유료 전용 모델 등)
+        if any(k in upper for k in (
+            "LIMIT: 0",
+            "LIMIT:0",
+            "NOT AVAILABLE ON THE FREE",
+            "BILLING ACCOUNT",
+        )):
+            return ErrorKind.MODEL_UNAVAILABLE, None
 
         return ErrorKind.RATE_LIMIT_MINUTE, retry_hint
 
