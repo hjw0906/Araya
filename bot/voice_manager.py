@@ -11,6 +11,7 @@ import discord
 from discord.ext import voice_recv
 
 from ai.gemini_client import GeminiAIClient
+from audio.dave_patch import apply_voice_recv_dave_patch
 from audio.player import GuildAudioPlayer
 from audio.receiver import ArayaAudioSink, CapturedUtterance
 from audio.stt import SpeechToTextEngine
@@ -137,6 +138,7 @@ class VoiceSessionManager:
                 return False, f"음성 채널에 입장하지 못했어. 권한이나 연결 상태를 확인해 줘. ({exc})"
 
     def _attach_pipeline(self, guild_id: int, vc: voice_recv.VoiceRecvClient) -> None:
+        apply_voice_recv_dave_patch()
         loop = asyncio.get_running_loop()
         bot_user_id = self.bot.user.id if self.bot.user else None
 
@@ -233,12 +235,25 @@ class VoiceSessionManager:
         if session is None or not session.voice_client.is_connected():
             return
 
+        logger.info(
+            "음성 발화 감지됨 -> STT 전송 (guild=%s, user=%s, 길이=%dms)",
+            utterance.guild_id,
+            utterance.user_id,
+            utterance.duration_ms,
+        )
+
         current_task = asyncio.current_task()
         if current_task is not None:
             session.active_tasks.add(current_task)
 
         try:
             transcript = await self.stt_engine.transcribe(utterance.pcm16k_mono)
+            logger.info(
+                "STT 변환 결과 (guild=%s, user=%s): %r",
+                utterance.guild_id,
+                utterance.user_id,
+                transcript,
+            )
             if not transcript:
                 return
 
