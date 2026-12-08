@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 try:
     from zoneinfo import ZoneInfo
@@ -115,7 +115,6 @@ def _seconds_until_pacific_midnight(fallback_seconds: float = 3600.0) -> float:
     try:
         tz = ZoneInfo("America/Los_Angeles") if ZoneInfo is not None else timezone(timedelta(hours=-8))
     except Exception:
-        # Windows 환경 등에 tzdata 패키지가 없을 경우 PST(UTC-8)로 폴백
         tz = timezone(timedelta(hours=-8))
 
     try:
@@ -123,7 +122,7 @@ def _seconds_until_pacific_midnight(fallback_seconds: float = 3600.0) -> float:
         next_midnight = (now + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
         )
-        remaining = (next_midnight - now).total_seconds() + 60.0  # 초기화 여유 버퍼 60초
+        remaining = (next_midnight - now).total_seconds() + 60.0
         return max(60.0, remaining)
     except Exception:
         return fallback_seconds
@@ -244,47 +243,73 @@ class ModelStats:
 class GeminiModelManager:
     """
     Gemini 무료 티어 다중 모델 폴백 및 쿨다운 관리자.
-
-    예시:
-        manager = GeminiModelManager(
-            models=["gemini-3.8-flash", "gemini-3.5-flash-lite"],
-            manager_label="TEXT",
-        )
-        result, used_model = await manager.execute_with_fallback(
-            lambda model_name: call_api(model_name),
-            operation_name="챗봇 응답",
-        )
     """
 
     def __init__(
         self,
-        models: List[str],
+        models: Optional[List[str]] = None,
         *,
+        priority_models: Optional[List[str]] = None,
         primary_cooldown_seconds: float = 65.0,
+        rate_limit_cooldown_seconds: Optional[float] = None,
         daily_quota_cooldown_seconds: float = 3600.0,
+        daily_limit_cooldown_seconds: Optional[float] = None,
+        daily_cooldown_seconds: Optional[float] = None,
         server_error_cooldown_seconds: float = 15.0,
+        transient_cooldown_seconds: Optional[float] = None,
+        transient_error_cooldown_seconds: Optional[float] = None,
         allow_paid_models: bool = False,
-        manager_label: str = "TEXT",
+        manager_label: Optional[str] = None,
+        label: Optional[str] = None,
+        name: Optional[str] = None,
         free_tier_only: bool = True,
         auto_migrate_legacy_models: bool = True,
+        **extra_kwargs: Any,
     ):
-        self.label = manager_label
-        self.primary_cooldown_seconds = primary_cooldown_seconds
-        self.daily_quota_cooldown_seconds = daily_quota_cooldown_seconds
-        self.server_error_cooldown_seconds = server_error_cooldown_seconds
+        self.label = manager_label or label or name or "TEXT"
+        self.primary_cooldown_seconds = (
+            float(rate_limit_cooldown_seconds)
+            if rate_limit_cooldown_seconds is not None
+            else float(primary_cooldown_seconds)
+        )
+        self.daily_quota_cooldown_seconds = float(
+            daily_limit_cooldown_seconds
+            if daily_limit_cooldown_seconds is not None
+            else (
+                daily_cooldown_seconds
+                if daily_cooldown_seconds is not None
+                else daily_quota_cooldown_seconds
+            )
+        )
+        self.server_error_cooldown_seconds = float(
+            transient_cooldown_seconds
+            if transient_cooldown_seconds is not None
+            else (
+                transient_error_cooldown_seconds
+                if transient_error_cooldown_seconds is not None
+                else server_error_cooldown_seconds
+            )
+        )
         self.free_tier_only = free_tier_only and not allow_paid_models
+
+        if extra_kwargs:
+            logger.debug(
+                f"[{self.label}] 호환성을 위해 무시된 추가 초기화 인자: {list(extra_kwargs.keys())}"
+            )
+
+        raw_models = models if models is not None else (priority_models or [])
 
         # TTS 매니저 여부 판별
         is_tts = (
-            manager_label.upper() == "TTS"
-            or any("tts" in (m or "").lower() for m in (models or []))
+            self.label.upper() == "TTS"
+            or any("tts" in (m or "").lower() for m in raw_models)
         )
         default_pool = _FREE_TIER_TTS_MODELS if is_tts else _FREE_TIER_TEXT_MODELS
 
         cleaned: List[str] = []
         seen = set()
 
-        for raw in (models or []):
+        for raw in raw_models:
             m = raw.strip()
             if not m:
                 continue
@@ -313,7 +338,6 @@ class GeminiModelManager:
                 cleaned.append(m)
 
         # 3) 무료 티어 모드에서는 가용 무료 모델을 폴백 풀에 자동 보강
-        #    (한 모델이 RPM/RPD에 걸려도 다른 무료 모델 할당량으로 자동 전환)
         if self.free_tier_only:
             for free_model in default_pool:
                 if free_model not in seen:
@@ -338,11 +362,9 @@ class GeminiModelManager:
 
     @staticmethod
     def _migrate_legacy_model(model_lower: str, *, is_tts: bool) -> str:
-        # 정확히 일치하는 매핑 우선
         if model_lower in _LEGACY_MODEL_REPLACEMENTS:
             return _LEGACY_MODEL_REPLACEMENTS[model_lower]
 
-        # 접두사 기반 구버전 모델(1.5 / 2.0 / 2.5) 일괄 치환
         if model_lower.startswith(("gemini-1.5-", "gemini-2.0-", "gemini-2.5-")):
             if is_tts or "tts" in model_lower:
                 return "gemini-3.8-flash-lite-tts"
@@ -423,7 +445,6 @@ class GeminiModelManager:
 
         if kind == ErrorKind.RATE_LIMIT_MINUTE:
             stats.rate_limits += 1
-            # 무료 티어 RPM 경계 재충돌 방지를 위해 retry_hint에 +2초 버퍼 추가
             cooldown = (retry_hint + 2.0) if retry_hint else self.primary_cooldown_seconds
             stats.cooldown_until = max(stats.cooldown_until, now + cooldown)
             logger.warning(
@@ -450,7 +471,6 @@ class GeminiModelManager:
             )
 
         elif kind == ErrorKind.MODEL_UNAVAILABLE:
-            # 404 / 종료됨 / 무료 티어 미지원 모델은 불필요한 재호출 방지를 위해 비활성화
             stats.permanently_disabled = True
             logger.error(
                 f"[{self.label}] '{model_name}' 사용 불가(404/무료 티어 제한) → 비활성화 처리: {exc}"
@@ -475,7 +495,6 @@ class GeminiModelManager:
         """
         available = self.get_available_models()
 
-        # 모든 모델이 쿨다운 중이면 짧은 RPM 대기 시간은 기다렸다가 재시도
         if not available:
             wait = self.get_next_available_wait()
             if wait == float("inf"):
@@ -512,11 +531,9 @@ class GeminiModelManager:
                 last_exc = exc
                 kind = self.record_failure(model_name, exc)
 
-                # 잘못된 API 키/요청 등 다른 모델로 넘어가도 해결 안 되는 에러는 즉시 전파
                 if kind == ErrorKind.NON_RECOVERABLE:
                     raise
 
-                # 다음 폴백 모델로 전환
                 remaining = available[idx + 1:]
                 if remaining:
                     logger.info(
